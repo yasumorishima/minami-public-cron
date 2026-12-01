@@ -34,6 +34,8 @@ jobs:
       - name: Probe Vercel proxy with health-check dispatch
         env:
           GAS_WEBHOOK_SECRET: ${{ secrets.GAS_WEBHOOK_SECRET }}
+          # Vercel firewall lets /api/gas-proxy/* through only for GAS or this header (2026-12-01)
+          GAS_PROXY_PROBE_TOKEN: ${{ secrets.GAS_PROXY_PROBE_TOKEN }}
         run: |
           set -euo pipefail
           # 後続の ack 確認が「この probe より後の ack か」を見るための基準時刻。
@@ -55,6 +57,7 @@ jobs:
             http=$(echo "$payload" | curl --max-time 20 -sS -o "$BODY" -w "%{http_code}" \
               -X POST "$VERCEL_PROXY_URL" \
               -H "Content-Type: application/json" \
+              -H "x-gas-proxy-probe: $GAS_PROXY_PROBE_TOKEN" \
               --data @-) || http="000"
             echo "attempt=$attempt vercel_proxy_http=$http"
             head -c 500 "$BODY" || true
