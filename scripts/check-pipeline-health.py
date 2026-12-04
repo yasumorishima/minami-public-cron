@@ -3,10 +3,12 @@
 直近の run が失敗していれば private repo に追跡 issue を作成し GAS 経由で admin にメール通知。
 sync-roles のような cron 定期実行は「一定時間走っていない (liveness)」も検出する。
 復旧 (問題解消) を検出したら対応する監視 issue を自動 close する。
+南高では日次メッセージ (今日のひとこと) が実際に作られているかも見る (check_daily_message)。
 health-check.yml から hourly に呼ばれる。"""
 import os
 import json
 import datetime
+import time
 import urllib.request
 import urllib.error
 
@@ -222,6 +224,179 @@ def detect_problem(wf, st):
     return None
 
 
+# ---------------------------------------------------------------------------
+# 日次メッセージ (今日のひとこと) が実際に作られているかの監視 (2026-12-05)
+# 2026-12-02 12:00 JST から 12/04 07:09 まで API が 502 を返し 6 回分作られなかったが、
+# daily-message.yml は通常の失敗を warning で済ませ、最後の 30 分の回は GitHub が配信しなかったため
+# run は一度も赤くならず誰にも届かなかった。workflow の成否ではなく daily_messages の行の有無で判定する。
+# 南高だけで使う。ファニーズには日次メッセージが無いので workflow 側で DAILY_MESSAGE_CHECK=0 にする。
+# ---------------------------------------------------------------------------
+DAILY_MESSAGE_CHECK = os.environ.get("DAILY_MESSAGE_CHECK", "") == "1"
+# 判定する時刻を過去に置く試験用 (ISO 8601・タイムゾーン付き)。指定時は判定を表示するだけで Issue/メールは触らない
+DAILY_MESSAGE_AS_OF = os.environ.get("DAILY_MESSAGE_AS_OF", "").strip()
+JST = datetime.timezone(datetime.timedelta(hours=9))
+# daily-message の API と同じ枠 (JST): 06-12 朝 / 12-18 昼 / 18-24 夜。00-06 は作らない
+DAILY_SLOTS = (("morning", 6, 12), ("noon", 12, 18), ("night", 18, 24))
+DAILY_SLOT_LABELS = {"morning": "朝", "noon": "昼", "night": "夜"}
+# 枠が閉じても作られていない回がこの数だけ続いたら知らせる (1 回だけの欠けは次の回で取り戻せるので知らせない)
+DAILY_MISSING_ALERT = 2
+DAILY_TITLE = "🚨 [監視] 日次メッセージ（今日のひとこと）が作られていません"
+
+
+def daily_slot_windows(now_jst, days=3):
+    """now_jst を含む直近 days 日の枠を古い順に返す: [(date 'YYYY-MM-DD', slot, start, end), ...]"""
+    out = []
+    for back in range(days - 1, -1, -1):
+        day = (now_jst - datetime.timedelta(days=back)).date()
+        for slot, h0, h1 in DAILY_SLOTS:
+            start = datetime.datetime(day.year, day.month, day.day, h0, tzinfo=JST)
+            out.append((day.isoformat(), slot, start, start + datetime.timedelta(hours=h1 - h0)))
+    return out
+
+
+def judge_daily(now_jst, present):
+    """present = 作られている (date, slot) の集合。
+    いま開いている枠が既に作られていれば健全。そうでなければ、閉じた枠を新しい順にたどって
+    作られていない回が DAILY_MISSING_ALERT 回以上続いていれば問題。
+    戻り値 (problem, missing): problem は説明文 (健全なら None)、missing は連続して欠けた枠 (新しい順)。"""
+    windows = daily_slot_windows(now_jst)
+    for d, slot, start, end in windows:
+        if start <= now_jst < end and (d, slot) in present:
+            return None, []
+    missing = []
+    for d, slot, start, end in reversed([w for w in windows if w[3] <= now_jst]):
+        if (d, slot) in present:
+            break
+        missing.append((d, slot))
+    if len(missing) >= DAILY_MISSING_ALERT:
+        names = "、".join("%s %s" % (d, DAILY_SLOT_LABELS[s]) for d, s in missing)
+        return "枠が閉じても作られていない回が %d 回続いています（%s）" % (len(missing), names), missing
+    return None, missing
+
+
+def fetch_daily_present(oldest_date, as_of_utc):
+    """daily_messages から oldest_date 以降の (date, slot) を読む。as_of_utc より後に作られた行は無いものとして扱う。
+    戻り値 (present, error)。一過性 (5xx・通信断・応答の形の崩れ) で 3 回とも読めなければ (None, None) = 今回は判定しない。
+    鍵が無い・4xx のように引き直しても変わらない失敗は (None, 説明) = 検査できない状態として知らせる
+    (黙って判定をやめ続けると、表の改名や権限の消失で監視が永久に効かなくなる)。"""
+    url = os.environ.get("SUPABASE_URL", "").rstrip("/")
+    key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
+    if not (url and key):
+        return None, "SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY が設定されていないため検査できません"
+    req_url = "%s/rest/v1/daily_messages?select=date,slot,created_at&date=gte.%s&order=date.asc" % (url, oldest_date)
+    headers = {"apikey": key, "Authorization": "Bearer " + key, "Accept": "application/json", "User-Agent": UA}
+    for attempt in (1, 2, 3):
+        try:
+            req = urllib.request.Request(req_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=30) as r:
+                rows = json.loads(r.read())
+            present = set()
+            for row in rows:
+                created = row.get("created_at") or ""
+                try:
+                    created_at = datetime.datetime.fromisoformat(created.replace("Z", "+00:00"))
+                except ValueError:
+                    created_at = None
+                if created_at is not None and created_at > as_of_utc:
+                    continue
+                present.add((row.get("date"), row.get("slot")))
+            return present, None
+        except urllib.error.HTTPError as e:
+            # 鍵の誤りなど 4xx は引き直しても変わらない
+            print("  ::warning::日次メッセージ: daily_messages の読み取りが HTTP %s (attempt %d)" % (e.code, attempt))
+            if e.code < 500:
+                return None, "daily_messages の読み取りが HTTP %s で失敗するため検査できません" % e.code
+        except Exception as e:
+            print("  ::warning::日次メッセージ: daily_messages の読み取りに失敗 (%s, attempt %d)" % (type(e).__name__, attempt))
+        if attempt < 3:
+            time.sleep(10)
+    return None, None
+
+
+def check_daily_message(issues):
+    """問題があれば Issue (+メール) を出し、解消していれば Issue を close する。配信できなかった件数を返す。"""
+    if not DAILY_MESSAGE_CHECK:
+        print("日次メッセージ: この repo では検査しません (DAILY_MESSAGE_CHECK != 1)")
+        return 0
+    dry_run = bool(DAILY_MESSAGE_AS_OF)
+    if dry_run:
+        try:
+            as_of = datetime.datetime.fromisoformat(DAILY_MESSAGE_AS_OF.replace("Z", "+00:00"))
+        except ValueError:
+            raise SystemExit("DAILY_MESSAGE_AS_OF が ISO 8601 ではありません (例 2026-12-03T00:10:00+09:00)")
+        if as_of.tzinfo is None:
+            raise SystemExit("DAILY_MESSAGE_AS_OF にはタイムゾーンを付けてください (例 2026-12-03T00:10:00+09:00)")
+    else:
+        as_of = now()
+    now_jst = as_of.astimezone(JST)
+    oldest = daily_slot_windows(now_jst)[0][0]
+    present, read_error = fetch_daily_present(oldest, as_of.astimezone(datetime.timezone.utc))
+    if present is None and read_error is None:
+        print("日次メッセージ: 一過性の失敗で読み取れなかったので今回は判定しません (Issue はそのまま)")
+        return 0
+    if read_error is not None:
+        problem, missing, present = read_error, [("?", "?")], set()
+    else:
+        problem, missing = judge_daily(now_jst, present)
+    made = sorted(k for k in present if k[0] >= oldest)
+    print("日次メッセージ: 判定時刻 %s JST・作られている枠 %s・連続して欠けた枠 %s" % (
+        now_jst.strftime("%Y-%m-%d %H:%M"),
+        ", ".join("%s/%s" % k for k in made) or "なし",
+        ", ".join("%s/%s" % k for k in missing) or "なし"))
+    if dry_run:
+        print("日次メッセージ: [試験] 判定=%s (DAILY_MESSAGE_AS_OF 指定のため Issue/メールは触りません)" % (problem or "健全"))
+        return 0
+    if problem is not None:
+        if DAILY_TITLE in issues:
+            print("  既報 (open issue #%s) のため通知 skip: 日次メッセージ" % issues[DAILY_TITLE])
+            return 0
+        runs_url = "https://github.com/%s/%s/actions/workflows/daily-message.yml" % (OWNER, PUB_REPO)
+        body = ("自動監視 (health-check) が、日次メッセージ（今日のひとこと）が作られていないことを検出しました。\n\n"
+                "| 項目 | 内容 |\n|---|---|\n"
+                "| 検出内容 | **%s** |\n"
+                "| 判定時刻 (JST) | %s |\n"
+                "| 判定の方法 | daily_messages に (日付, 枠) の行があるか（workflow の成否ではない） |\n"
+                "| 生成 workflow の実行記録 | %s |\n\n"
+                "### 主な原因の候補\n"
+                "- `/api/cron/daily-message` が Gemini / 天気 API の失敗で 502 を返している（2026-12-02 は Gemini の 429）\n"
+                "- `CRON_SECRET` の不一致（401）や Vercel 側の遮断\n"
+                "- 呼び出し側（public-cron の定期実行と RPi5 の cron）がどちらも止まっている\n\n"
+                "### 対応\n"
+                "1. 上の実行記録で API の応答（HTTP コードと本文）を確認\n"
+                "2. 原因を修正\n"
+                "3. daily-message を手動 dispatch（slot=all）で再実行し、新しい回が作られることを確認\n\n"
+                "※ この issue は新しい回が作られると自動 close されます。手動 close も可。") % (
+                    problem, now_jst.strftime("%Y-%m-%d %H:%M"), runs_url)
+        delivered = False
+        issue_url = runs_url
+        try:
+            created_issue = gh("/repos/%s/%s/issues" % (OWNER, PRIV_REPO), APP_TOKEN, "POST", {"title": DAILY_TITLE, "body": body})
+            issue_url = created_issue.get("html_url", runs_url)
+            print("  issue 作成: %s" % issue_url)
+            delivered = True
+        except urllib.error.HTTPError as e:
+            print("  ::warning::issue 作成失敗: HTTP %s %s" % (e.code, e.read()[:200]))
+        except Exception as e:
+            print("  ::warning::issue 作成失敗: %s" % type(e).__name__)
+        if send_email("日次メッセージ: %s" % problem, issue_url):
+            delivered = True
+        if not delivered:
+            print("  ::error::日次メッセージの異常を検出したが issue/メールどちらも配信できませんでした")
+            return 1
+        return 0
+    if DAILY_TITLE in issues and not missing:
+        num = issues[DAILY_TITLE]
+        try:
+            gh("/repos/%s/%s/issues/%d/comments" % (OWNER, PRIV_REPO, num), APP_TOKEN, "POST", {"body": "✅ 自動監視: 日次メッセージが再び作られていることを確認したため自動 close します。 (判定時刻 %s JST)" % now_jst.strftime("%Y-%m-%d %H:%M")})
+            gh("/repos/%s/%s/issues/%d" % (OWNER, PRIV_REPO, num), APP_TOKEN, "PATCH", {"state": "closed"})
+            print("  復旧検出: issue #%d を close" % num)
+        except urllib.error.HTTPError as e:
+            print("  ::warning::issue #%d の close 失敗: HTTP %s" % (num, e.code))
+        except Exception as e:
+            print("  ::warning::issue #%d の close 失敗: %s" % (num, type(e).__name__))
+    return 0
+
+
 def main():
     statuses = {}
     for wf in WORKFLOWS:
@@ -288,6 +463,7 @@ def main():
                     print("  復旧検出: issue #%d を close" % num)
                 except urllib.error.HTTPError as e:
                     print("  ::warning::issue #%d の close 失敗: HTTP %s" % (num, e.code))
+    undelivered = undelivered + check_daily_message(issues)
     if undelivered > 0:
         raise SystemExit("alert 配信に失敗した異常が %d 件あります" % undelivered)
     print("✅ パイプライン監視ステップ完了")
