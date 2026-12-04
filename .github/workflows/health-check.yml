@@ -9,6 +9,10 @@ on:
         description: "1 でアラート経路(issue+メール)を合成失敗で検証"
         required: false
         default: "0"
+      daily_message_as_of:
+        description: "日次メッセージの検査を過去の時刻で試す (例 2026-12-03T00:10:00+09:00)。指定時、日次メッセージの検査だけは判定を表示するだけで Issue/メールを触らない (会員パイプラインの検査はいつもどおり走る)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -283,4 +287,9 @@ jobs:
           GAS_WEBHOOK_URL: ${{ secrets.GAS_WEBHOOK_URL }}
           GAS_WEBHOOK_SECRET: ${{ secrets.GAS_WEBHOOK_SECRET }}
           HEALTHCHECK_FORCE_TEST: ${{ github.event.inputs.force_test_alert }}
+          # 日次メッセージ (今日のひとこと) が実際に作られているかも見る。daily_messages を読むだけ (2026-12-05)
+          DAILY_MESSAGE_CHECK: "1"
+          DAILY_MESSAGE_AS_OF: ${{ github.event.inputs.daily_message_as_of }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
         run: python3 scripts/check-pipeline-health.py
