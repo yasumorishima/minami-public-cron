@@ -184,6 +184,17 @@ jobs:
                   current_role = r
                   break
 
+          # sync-roles と同じく、個別ファイルがあればその役割を優先する。
+          # 見ないと、個別ファイルの editor / admin が「新規の会員」になり、マージで権限が下がる
+          _member_file = f"config/members/{uid}.yml"
+          if os.path.exists(_member_file):
+              with open(_member_file) as _f:
+                  _file_role = str((yaml.safe_load(_f) or {}).get("role") or "member").strip()
+              if _file_role in ("admin", "editor", "member"):
+                  current_role = _file_role
+              elif _file_role == "viewer":
+                  current_role = None
+
           if current_role == "admin":
               print("::warning::admin権限はワークフローから変更できません")
               sys.exit(0)
