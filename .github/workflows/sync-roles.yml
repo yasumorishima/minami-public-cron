@@ -266,7 +266,15 @@ jobs:
                           payload["graduation_class"] = grad
                       body = json.dumps(payload).encode()
                       req = urllib.request.Request(url, data=body, headers=HEADERS, method="POST")
-                      urllib.request.urlopen(req)
+                      try:
+                          urllib.request.urlopen(req)
+                      except urllib.error.HTTPError as _he:
+                          # 退会してログイン情報が無い uid だけ飛ばす（23503 = 外部キー違反）。
+                          # 止めると、この人の後ろの全員の更新も降格も行われない。ほかの 409 は従来どおり止める
+                          if _he.code != 409 or b'"23503"' not in _he.read():
+                              raise
+                          print("::warning::退会済みの uid が config に残っています（飛ばしました）: " + uid[:8])
+                          continue
                       print(f"  Created {uid[:8]}: {target_role}")
                       created += 1
                       notify_queue.append((uid, target_role, "created", grad or ""))
