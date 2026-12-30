@@ -71,9 +71,9 @@ jobs:
           echo "$DOCS_RESP" | jq -r '.content' | base64 -d > /tmp/docs-readme.md
           SHA=$(echo "$DOCS_RESP" | jq -r '.sha')
 
-          for key in ts_files loc pages apis components tables_main tables_hist migrations workflows senseki; do
+          for key in ts_files loc pages apis components tables_main tables_hist migrations workflows senseki next react typescript tailwind; do
             value=$(grep -oP "<!--stat:${key}-->\K[^<]*" ob-source/README.md | head -1)
-            if [[ "$value" =~ ^~?[0-9][0-9,]*$ ]]; then
+            if [[ "$value" =~ ^~?[0-9][0-9,]*(\.[0-9]+)?$ ]]; then
               sed -i "s/<!--stat:${key}-->[^<]*<!--\/stat-->/<!--stat:${key}-->${value}<!--\/stat-->/g" /tmp/docs-readme.md
             fi
           done
@@ -161,7 +161,7 @@ jobs:
           python3 -I - <<'PY'
           import subprocess, json, re, binascii
           fn = subprocess.run(["gh","api","repos/yasumorishima/yokohama-funnies/contents/README.md","-H","Accept: application/vnd.github.raw"],capture_output=True,text=True).stdout
-          stats = {k: v for k, v in re.findall(r"<!--stat:([a-z_]+)-->([^<]*)<!--/stat-->", fn) if re.fullmatch(r"~?[0-9][0-9,]*", v)}
+          stats = {k: v for k, v in re.findall(r"<!--stat:([a-z_]+)-->([^<]*)<!--/stat-->", fn) if re.fullmatch(r"~?[0-9][0-9,]*(\.[0-9]+)?", v)}
           dr = subprocess.run(["gh","api","repos/yasumorishima/yokohama-funnies-docs/contents/README.md"],capture_output=True,text=True)
           if not stats or dr.returncode != 0:
               print("::warning::funnies stats or docs read failed (DOCS_SYNC_PAT access?)")
